@@ -1,8 +1,13 @@
 name: Monitor
 
+# GitHub's own cron is best-effort: a */5 schedule on a quiet repo actually
+# fires only a few times a day. So each run checks every 5 minutes for about
+# an hour, then starts the next run itself (workflow_dispatch is the one event
+# GITHUB_TOKEN is allowed to trigger). The hourly schedule only restarts the
+# chain if it ever breaks; the concurrency group keeps it to one chain.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       test_notification:
@@ -16,11 +21,15 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 75
+    env:
+      CHECKS_PER_RUN: 12        # 12 x 5 min = about 1 hour per run
+      INTERVAL_SECONDS: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -28,28 +37,51 @@ jobs:
         with:
           node-version: 22
 
+      - name: Send test notification
+        if: ${{ inputs.test_notification }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: node monitor.mjs --test-notify
+
       - name: Load previous status
+        if: ${{ !inputs.test_notification }}
         run: |
           if git fetch --depth=1 origin data 2>/dev/null; then
             git show FETCH_HEAD:status.json > status.json
           fi
 
-      - name: Run checks
+      # status.json lives on its own single-commit `data` branch so the main
+      # branch history (and the Pages site) isn't rebuilt every 5 minutes.
+      - name: Check every 5 minutes
+        if: ${{ !inputs.test_notification }}
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
           DASHBOARD_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
-        run: node monitor.mjs ${{ inputs.test_notification && '--test-notify' || '' }}
-
-      # status.json lives on its own single-commit `data` branch so the main
-      # branch history (and the Pages site) isn't rebuilt every 5 minutes.
-      - name: Save status
-        if: ${{ !inputs.test_notification }}
+          PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
-          mkdir out && cp status.json out/ && cd out
-          git init -q -b data
-          git config user.name "status-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add status.json
-          git commit -qm "status $(date -u +%FT%TZ)"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+          save() {
+            rm -rf out && mkdir out && cp status.json out/
+            ( cd out
+              git init -q -b data
+              git config user.name "status-bot"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add status.json
+              git commit -qm "status $(date -u +%FT%TZ)"
+              git push -qf "$PUSH_URL" data ) || echo "::warning::could not save status.json"
+          }
+          for i in $(seq 1 "$CHECKS_PER_RUN"); do
+            start=$(date +%s)
+            node monitor.mjs || echo "::warning::check $i failed"
+            save
+            if [ "$i" -lt "$CHECKS_PER_RUN" ]; then
+              wait=$(( INTERVAL_SECONDS - ($(date +%s) - start) ))
+              [ "$wait" -gt 0 ] && sleep "$wait"
+            fi
+          done
+
+      - name: Start next run
+        if: ${{ always() && !inputs.test_notification && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run monitor.yml --ref main -R ${{ github.repository }}

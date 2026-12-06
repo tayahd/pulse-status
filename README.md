@@ -2,7 +2,7 @@
 
 Uptime monitor and status dashboard for Pulse, kept separate from the app itself.
 
-- **Checker:** `monitor.mjs` runs every 5 minutes via GitHub Actions (`.github/workflows/monitor.yml`).
+- **Checker:** `monitor.mjs` runs every 5 minutes via GitHub Actions (`.github/workflows/monitor.yml`). Each run does 12 checks (about an hour), then starts the next run itself. An hourly schedule restarts the chain if it ever stops.
 - **Services checked:** Website (Vercel), Sign-in (Supabase Auth), Database (Supabase REST), Bank sync (Supabase Edge Functions).
 - **Data:** written to `status.json` on the `data` branch (one commit, force-pushed each run).
 - **Dashboard:** `index.html`, served by GitHub Pages: https://tayahd.github.io/pulse-status/
